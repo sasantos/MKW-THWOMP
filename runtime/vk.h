@@ -404,6 +404,9 @@ int vk_texture_cpu_stale(uint64_t addr, uint64_t size);    // a GPU-written mirr
 uint64_t vk_texture_dirty_fence(uint64_t addr, uint64_t size);   // newest recorded writer of such a texture; 0: none
 void vk_texture_write_back(uint64_t addr, uint64_t size);   // writes those images back into their storage (waits)
 void vk_texture_range_gone(uint64_t lo, uint64_t size, VmaAllocation alloc);   // vk_pool_fini: drop the images there
+// Sparse MapVirtual just backed [lo, lo+size) of a virtual pool: CompactLayers / decoded images that
+// sample that guest range must re-upload (Eglantine RefreshSparseTiles on sparse mapping changes).
+void vk_texture_sparse_pages_mapped(uint64_t lo, uint64_t size);
 void vk_texture_stats(uint64_t *images, uint64_t *uploads, uint64_t *reuploads);
 // Entries now, live and released (TextureFinalize, kept until sweep_released), with the bytes of their own memory
 // (images not bound into pool memory).

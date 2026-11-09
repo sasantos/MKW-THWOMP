@@ -498,7 +498,17 @@ int vk_pool_map_virtual(pool_t *v, int n, const void *requests) {
             r->pt[first + k] = (VPage){ph, ph ? (uint64_t)rq[i].physical_offset + k * NVN_VPOOL_PAGE : 0};
     }
     plat_mutex_unlock(&pool_lock);
-    if (!ok) rt_log("vk: MapVirtual on pool %p failed", (void *)v->mem);
+    // CompactLayers host images sample the virtual address; remapping physical pages under them
+    // leaves stale GPU texels until the next upload (Eglantine RefreshSparseTiles). Done after the
+    // pool lock so texture re-upload marking cannot nest with pool_lock.
+    if (ok) {
+        for (int i = 0; i < n; i++) {
+            if (!rq[i].physical_pool || !rq[i].size) continue;
+            vk_texture_sparse_pages_mapped((uint64_t)(uintptr_t)v->mem + (uint64_t)rq[i].virtual_offset, rq[i].size);
+        }
+    } else {
+        rt_log("vk: MapVirtual on pool %p failed", (void *)v->mem);
+    }
     return ok;
 }
 

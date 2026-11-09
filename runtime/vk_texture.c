@@ -1157,6 +1157,31 @@ void vk_texture_range_gone(uint64_t lo, uint64_t size, VmaAllocation alloc) {
     unlock();
 }
 
+void vk_texture_sparse_pages_mapped(uint64_t lo, uint64_t size) {
+    if (!size || lo > UINT64_MAX - size) return;
+    uint64_t hi = lo + size;
+    lock();
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < by_key.cap; i++) {
+        Tex *e = by_key.vals[i];
+        if (!e || !e->uploaded) continue;
+        uint64_t a = e->key.addr, b = a + e->t.L.size;
+        if (a >= hi || b <= lo) continue;
+        // Force make_fresh_snap to re-read guest storage through the new page-table mapping.
+        e->uploaded = 0;
+        e->checked = 0;
+        e->wgen = 0;
+        n++;
+    }
+    unlock();
+    if (n) {
+        static volatile int32_t logged;
+        if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 8)
+            rt_log("vk: sparse MapVirtual invalidated %u uploaded texture(s) in %#llx+%#llx for re-upload",
+                   n, (unsigned long long)lo, (unsigned long long)size);
+    }
+}
+
 // ---------------------------------------------------------------- descriptor slots
 static int descriptor_key(const dpool_ref *pool, int id, uint32_t limit, VkDescKey *key) {
     if (!pool || !pool->addr || !pool->count || pool->count > limit || id < 0 || (uint32_t)id >= pool->count ||
