@@ -544,10 +544,23 @@ static int decoded_astc_sub(const tex_t *t, const view_t *v, int has_v, const NV
     if (!s->w) s->w = 1;
     if (!s->h) s->h = 1;
     if ((uint64_t)s->x + s->w > w || (uint64_t)s->y + s->h > h || (uint64_t)s->z + s->nz > layers) return 0;
-    // Block alignment in host space (BC3 uses 4×4; ASTC keeps its block size).
+    // Expand to whole blocks (BC3 4×4 / ASTC bw×bh). Streamed tile updates are often not block-aligned
+    // (MKW logged 510×510 into a CompactLayers host); incomplete blocks stay legal only at the mip edge.
     uint32_t bbw = f->astc_bc ? 4u : (uint32_t)f->astc_bw, bbh = f->astc_bc ? 4u : (uint32_t)f->astc_bh;
-    if (s->x % bbw || s->y % bbh || (s->w % bbw && (uint32_t)s->x + s->w != w) ||
-        (s->h % bbh && (uint32_t)s->y + s->h != h)) return 0;
+    if (bbw && bbh) {
+        uint32_t x0 = (uint32_t)s->x / bbw * bbw, y0 = (uint32_t)s->y / bbh * bbh;
+        uint32_t x1 = ((uint32_t)s->x + s->w + bbw - 1) / bbw * bbw;
+        uint32_t y1 = ((uint32_t)s->y + s->h + bbh - 1) / bbh * bbh;
+        if (x1 > w) x1 = w;
+        if (y1 > h) y1 = h;
+        s->x = (int32_t)x0;
+        s->y = (int32_t)y0;
+        s->w = x1 - x0;
+        s->h = y1 - y0;
+        if (!s->w || !s->h) return 0;
+        if (s->x % bbw || s->y % bbh || (s->w % bbw && (uint32_t)s->x + s->w != w) ||
+            (s->h % bbh && (uint32_t)s->y + s->h != h)) return 0;
+    }
     return 1;
 }
 
@@ -581,7 +594,8 @@ static int copy_decoded_astc(VkExec *ex, const p_copy_t2t *p) {
         return 1;
     }
     // CompactLayers: dest may be a folded top mip (scaled down). BC/ASTC cannot vkCmdBlitImage, so pick a
-    // same-size source mip when the staging image has one; otherwise the copy cannot be replayed.
+    // same-size source mip when the staging image has one. Block expansion can also leave a 1-block edge
+    // mismatch (429→432 vs 429); take the aligned intersection.
     if ((s.w != d.w || s.h != d.h) && si->levels > 1) {
         uint32_t old = s.level;
         for (uint32_t lv = old + 1; lv < si->levels; lv++) {
@@ -594,6 +608,16 @@ static int copy_decoded_astc(VkExec *ex, const p_copy_t2t *p) {
                 s.h = d.h;
                 break;
             }
+        }
+    }
+    if (s.w != d.w || s.h != d.h) {
+        uint32_t bbw = f.astc_bc ? 4u : (uint32_t)f.astc_bw, bbh = f.astc_bc ? 4u : (uint32_t)f.astc_bh;
+        uint32_t nw = s.w < d.w ? s.w : d.w, nh = s.h < d.h ? s.h : d.h;
+        if (bbw) nw = nw / bbw * bbw;
+        if (bbh) nh = nh / bbh * bbh;
+        if (nw && nh) {
+            s.w = d.w = nw;
+            s.h = d.h = nh;
         }
     }
     if (s.w != d.w || s.h != d.h) {

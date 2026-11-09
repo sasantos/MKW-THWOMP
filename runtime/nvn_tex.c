@@ -86,14 +86,47 @@ static void samples_xy(int s, uint32_t *sx, uint32_t *sy) {
     if (s == 2) *sx = 2; else if (s == 4) *sx = *sy = 2; else if (s == 8) { *sx = 4; *sy = 2; }
 }
 
+// Sparse 64 KiB tile shape in blocks (nxnative / Switch NVN): bpb → {tw, th}.
+static void sparse_tile_blocks(unsigned bpb, uint32_t *tw, uint32_t *th) {
+    if (bpb <= 1) { *tw = 256; *th = 256; }
+    else if (bpb == 2) { *tw = 256; *th = 128; }
+    else if (bpb == 4) { *tw = 128; *th = 128; }
+    else if (bpb == 8) { *tw = 128; *th = 64; }
+    else { *tw = 64; *th = 64; }   // 16-byte blocks (ASTC, BC7, …)
+}
+
+// Log2 GOB-rows of a sparse tile (8 for 8/16-byte formats); used when level 0 is ≥ one tile.
+static unsigned sparse_tile_h(unsigned bpb) {
+    uint32_t tw, th; sparse_tile_blocks(bpb, &tw, &th);
+    // Tile height in GOBs = ceil(th / 8); report log2 when it is a power of two.
+    unsigned gobs = (th + 7) / 8;
+    return gobs >= 16 ? 4 : gobs >= 8 ? 3 : gobs >= 4 ? 2 : gobs >= 2 ? 1 : 0;
+}
+
+static int sparse_level_tiled(const nvn_texdesc *d, fmt_t t, uint32_t w, uint32_t h, uint32_t z, unsigned dpl,
+                              unsigned level) {
+    if (!(d->flags & 0x20) || nvn_tex_is_linear(d)) return 0;   // NVN_TEXTURE_FLAGS_SPARSE
+    uint32_t tw, th; sparse_tile_blocks(t.bpb, &tw, &th);
+    uint32_t sx, sy; samples_xy(d->samples, &sx, &sy);
+    uint32_t lw = blk(mip(w * sx, level), t.bw);
+    uint32_t lh = dpl >= 2 ? blk(mip(h * sy, level), t.bh) : 1;
+    uint32_t ld = dpl >= 3 ? mip(z, level) : 1;
+    return lw >= tw && lh >= th && ld >= 1;
+}
+
 static uint64_t level_offset(const nvn_texdesc *d, unsigned level, unsigned dpl, uint32_t w, uint32_t h, uint32_t z,
                              unsigned tileH, unsigned tileD, fmt_t t) {
     uint32_t sx, sy; samples_xy(d->samples, &sx, &sy);
     uint64_t off = 0;
+    int sparse = (d->flags & 0x20) != 0;   // NVN_TEXTURE_FLAGS_SPARSE
+    uint32_t stw = 0, sth = 0;
+    if (sparse) sparse_tile_blocks(t.bpb, &stw, &sth);
     for (unsigned i = 0; i < level; i++) {
         uint32_t lw = blk(mip(w * sx, i), t.bw);
         uint32_t lh = dpl >= 2 ? blk(mip(h * sy, i), t.bh) : 1;
         uint32_t ld = dpl >= 3 ? mip(z, i) : 1;
+        // Sparse tiled levels pad width to whole 64 KiB tiles (nxnative level_walk).
+        if (sparse && lw >= stw && lh >= sth) lw = (lw + stw - 1) / stw * stw;
         uint32_t lwb = lw * t.bpb;
         unsigned th = adj_tile(tileH, 8, lh), td = adj_tile(tileD, 1, ld);
         uint32_t wg = (lwb + 63) / 64, hg = (lh + 7) / 8;
@@ -151,17 +184,26 @@ void nvn_tex_layout(const nvn_texdesc *d, nvn_texlayout *o) {
         unsigned pl = (unsigned)(d->pkg_block_h - 1) & 0xFF;
         if (dpl >= 2) tileH = pl & 0xF;
         if (dpl == 3) tileD = pl >> 4;
+    } else if ((d->flags & 0x20) && dpl >= 2 && sparse_level_tiled(d, t, w, h, z, dpl, 0) &&
+               (t.bpb == 8 || t.bpb == 16)) {
+        // Sparse without packaged layout: tile block height (nxnative sparse_tile_h), not automatic.
+        tileH = sparse_tile_h(t.bpb);
     } else if (dpl == 2) { uint32_t ah = blk(h * sy, t.bh); tileH = pick_tile((ah + ah / 2) / 8); }
     else if (dpl == 3) tileD = pick_tile(z + z / 2);
     uint64_t ls = layer_bytes(d, dpl, layered, w, h, z, tileH, tileD, t);
-    if ((d->flags & 0x200) && !d->pkg_block_h && minimal_layout_on()) {
+    if ((d->flags & 0x200) && !d->pkg_block_h && !(d->flags & 0x20) && minimal_layout_on()) {
         uint64_t minimal = layer_bytes(d, dpl, layered, w, h, z, 0, 0, t);
         if (minimal != ls) { tileH = tileD = 0; ls = minimal; }
     }
     o->tileH = tileH; o->tileD = tileD;
+    if (d->flags & 0x20) {   // NVN_TEXTURE_FLAGS_SPARSE
+        ls = (ls + 0xffffull) & ~0xffffull;   // sparse storage is 64 KiB aligned
+        o->align = 65536;
+    } else {
+        o->align = 512;
+    }
     o->layer_size = ls;
     o->size = layered ? ls * z : ls;
-    o->align = 512;
 }
 
 uint64_t nvn_tex_level_offset(const nvn_texdesc *d, unsigned level) {
