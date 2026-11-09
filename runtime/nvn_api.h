@@ -24,7 +24,11 @@ void nvn_called(uint8_t *seen, const char *name);          // the counting prolo
 static inline int nvn_arg_bool(const Cpu *c, int i) { return (int)(arg_x(c, i) & 0xff); }   // NVNboolean: low 8 bits only
 
 #define NVN_POOL_MAGIC MAGIC('P', 'O', 'O', 'L')           // pool_t.magic of an initialized pool
-#define NVN_VPOOL_PAGE 0x10000ull                          // NVN virtual mapping granularity (64 KiB)
+// NVN virtual/physical pool mapping granularity. NX1 documented 64 KiB; Switch 2 / Ampere titles
+// (MKW, nxnative sparse pools) issue MapVirtual sizes such as 0x56000 and physical pools of
+// 0x7fd8000 that are only 4 KiB aligned. A 4 KiB page table matches those mappings exactly
+// (nxnative: "textures read through a 4 KB page table of a sparse pool").
+#define NVN_VPOOL_PAGE 0x1000ull
 static inline int nvn_gpu_only(uint64_t a) { return a - RT_GPU_VA_BASE < RT_GPU_VA_SIZE; }   // address in the GPU window
 // A CPU-invisible physical or virtual pool lives in the GPU window: mem is its GPU address (never mapped on the host),
 // game_mem the game's storage (never touched), span the reserved window bytes, host NULL. Every other pool: mem is the

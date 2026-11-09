@@ -369,7 +369,14 @@ static int sub_resolve(const tex_t *t, const view_t *v, int has_v, const NVNcopy
         warn_once(W_FORMAT, "copy of depth-stencil format %#x texture: skipped", t->d.format);
         return 0;
     }
-    s->level = has_v && v->set_levels ? v->base_level : 0;
+    // CompactLayers: guest mip img->host_mip0 is host level 0 (vk_exec_draw.c sub_of / resolve_target).
+    uint32_t guest_level = has_v && v->set_levels ? v->base_level : 0;
+    if (guest_level < img->host_mip0) {
+        warn_once(W_REGION, "copy of trimmed guest mip %u (host starts at %u) of a %ux%u texture: skipped",
+                  guest_level, img->host_mip0, img->width, img->height);
+        return 0;
+    }
+    s->level = guest_level - img->host_mip0;
     s->layer0 = has_v && v->set_layers ? v->min_layer : 0;
     uint32_t lw = max1(img->width >> s->level), lh = max1(img->height >> s->level);
     s->x = r->xoffset, s->y = r->yoffset, s->z = r->zoffset;
@@ -381,8 +388,8 @@ static int sub_resolve(const tex_t *t, const view_t *v, int has_v, const NVNcopy
     if (s->level >= img->levels || s->x < 0 || s->y < 0 || s->z < 0 || !s->w || !s->h ||
         (uint64_t)s->x + s->w > lw || (uint64_t)s->y + s->h > lh || first + layers > img->layers ||
         (is3d && (uint64_t)s->z + s->nz > max1(img->depth >> s->level))) {
-        warn_once(W_REGION, "copy region %d,%d,%d %ux%ux%u outside level %u of a %ux%u texture: skipped", s->x, s->y,
-                  s->z, s->w, s->h, s->nz, s->level, img->width, img->height);
+        warn_once(W_REGION, "copy region %d,%d,%d %ux%ux%u outside host level %u (guest %u) of a %ux%u texture: skipped",
+                  s->x, s->y, s->z, s->w, s->h, s->nz, s->level, guest_level, img->width, img->height);
         return 0;
     }
     return 1;
@@ -508,7 +515,17 @@ static int decoded_astc_sub(const tex_t *t, const view_t *v, int has_v, const NV
     if (has_v && (v->set_format || v->set_target || v->set_swizzle || v->set_dsmode)) return 0;
     memset(s, 0, sizeof *s);
     s->img = img, s->aspect = VK_IMAGE_ASPECT_COLOR_BIT, s->f = *f;
-    s->level = has_v && v->set_levels ? v->base_level : 0;
+    // CompactLayers: remap guest mip → host level (same rule as sub_resolve / sub_of).
+    // Copies into a trimmed-away top mip are folded into host level 0 with coordinates
+    // scaled down by 2^(host_mip0 - guest_level), so MKW's 8192→array uploads still land.
+    uint32_t guest_level = has_v && v->set_levels ? v->base_level : 0;
+    uint32_t shift = 0;
+    if (guest_level < img->host_mip0) {
+        shift = img->host_mip0 - guest_level;
+        s->level = 0;
+    } else {
+        s->level = guest_level - img->host_mip0;
+    }
     s->layer0 = has_v && v->set_layers ? v->min_layer : 0;
     uint32_t levels = has_v && v->set_levels ? v->nlevels : img->levels;
     uint32_t layers = has_v && v->set_layers ? v->nlayers : img->layers;
@@ -517,16 +534,20 @@ static int decoded_astc_sub(const tex_t *t, const view_t *v, int has_v, const NV
         s->layer0 >= img->layers || !layers || layers > img->layers - s->layer0 ||
         r->xoffset < 0 || r->yoffset < 0 || r->zoffset < 0 || r->width < 0 || r->height < 0 || r->depth < 0) return 0;
     uint32_t w = max1(img->width >> s->level), h = max1(img->height >> s->level);
-    s->x = r->xoffset, s->y = r->yoffset, s->z = r->zoffset;
+    s->x = (int32_t)((uint32_t)r->xoffset >> shift);
+    s->y = (int32_t)((uint32_t)r->yoffset >> shift);
+    s->z = r->zoffset;
     if ((uint32_t)s->x >= w || (uint32_t)s->y >= h) return 0;
-    s->w = r->width ? (uint32_t)r->width : w - (uint32_t)s->x;
-    s->h = r->height ? (uint32_t)r->height : h - (uint32_t)s->y;
+    s->w = r->width ? (uint32_t)r->width >> shift : w - (uint32_t)s->x;
+    s->h = r->height ? (uint32_t)r->height >> shift : h - (uint32_t)s->y;
     s->nz = r->depth ? (uint32_t)r->depth : 1;
+    if (!s->w) s->w = 1;
+    if (!s->h) s->h = 1;
     if ((uint64_t)s->x + s->w > w || (uint64_t)s->y + s->h > h || (uint64_t)s->z + s->nz > layers) return 0;
-    // An incomplete ASTC block is legal only at that mip's edge on both sides of the copy.
-    if (s->x % f->astc_bw || s->y % f->astc_bh ||
-        (s->w % f->astc_bw && (uint32_t)s->x + s->w != w) ||
-        (s->h % f->astc_bh && (uint32_t)s->y + s->h != h)) return 0;
+    // Block alignment in host space (BC3 uses 4×4; ASTC keeps its block size).
+    uint32_t bbw = f->astc_bc ? 4u : (uint32_t)f->astc_bw, bbh = f->astc_bc ? 4u : (uint32_t)f->astc_bh;
+    if (s->x % bbw || s->y % bbh || (s->w % bbw && (uint32_t)s->x + s->w != w) ||
+        (s->h % bbh && (uint32_t)s->y + s->h != h)) return 0;
     return 1;
 }
 
@@ -550,10 +571,35 @@ static int copy_decoded_astc(VkExec *ex, const p_copy_t2t *p) {
     }
     const VkTexImage *si = vk_texture_get(p->src), *di = vk_texture_get(p->dst);
     Sub s, d;
-    if (!decoded_astc_sub(p->src, &p->sv, p->has_sv, &p->sr, &f, si, &s) ||
-        !decoded_astc_sub(p->dst, &p->dv, p->has_dv, &p->dr, &f, di, &d) || si->image == di->image ||
-        s.w != d.w || s.h != d.h || s.nz != d.nz) {
-        warn_once(W_COPY, "decoded ASTC copy requires distinct non-bound 2D images, valid views/block regions and equal extents: skipped");
+    int ok_s = decoded_astc_sub(p->src, &p->sv, p->has_sv, &p->sr, &f, si, &s);
+    int ok_d = decoded_astc_sub(p->dst, &p->dv, p->has_dv, &p->dr, &f, di, &d);
+    if (!ok_s || !ok_d || !si || !di || si->image == di->image || s.nz != d.nz) {
+        warn_once(W_COPY,
+                  "decoded ASTC copy skipped (src_ok=%d dst_ok=%d bound=%d/%d host_mip=%u/%u fmt %#x/%#x %ux%u vs %ux%u)",
+                  ok_s, ok_d, si && si->bound, di && di->bound, si ? si->host_mip0 : 0, di ? di->host_mip0 : 0,
+                  si ? (unsigned)si->format : 0, di ? (unsigned)di->format : 0, s.w, s.h, d.w, d.h);
+        return 1;
+    }
+    // CompactLayers: dest may be a folded top mip (scaled down). BC/ASTC cannot vkCmdBlitImage, so pick a
+    // same-size source mip when the staging image has one; otherwise the copy cannot be replayed.
+    if ((s.w != d.w || s.h != d.h) && si->levels > 1) {
+        uint32_t old = s.level;
+        for (uint32_t lv = old + 1; lv < si->levels; lv++) {
+            if (max1(si->width >> lv) == d.w && max1(si->height >> lv) == d.h) {
+                uint32_t sh = lv - old;
+                s.level = lv;
+                s.x = (int32_t)((uint32_t)s.x >> sh);
+                s.y = (int32_t)((uint32_t)s.y >> sh);
+                s.w = d.w;
+                s.h = d.h;
+                break;
+            }
+        }
+    }
+    if (s.w != d.w || s.h != d.h) {
+        warn_once(W_COPY,
+                  "decoded ASTC CompactLayers size mismatch %ux%u -> %ux%u (no matching src mip, compressed blit unsupported): skipped",
+                  s.w, s.h, d.w, d.h);
         return 1;
     }
     vk_exec_pass_end(ex);

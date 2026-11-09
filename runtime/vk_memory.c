@@ -3,7 +3,7 @@
 // upload batch (command buffer, staging buffers, deferred destruction) that vk_texture.c records into.
 //
 // Behaviour ported from MacNativeGames games/totk/third_party/d2r_gfx/gfx/nvn/totk_vpool.c (request checks, unmap
-// semantics, 64 KiB pages) and nvn_dirty.c (generation stamps: a texture is stale when a covered page carries a
+// semantics, NVN_VPOOL_PAGE pages) and nvn_dirty.c (generation stamps: a texture is stale when a covered page carries a
 // generation newer than its upload), @ b75be8cf (MIT, Copyright (c) 2026 jhaizhou; origin d2r-mobile); and from LAS
 // Recomp runtime/nvn/vulkan/exec.c:2094-2131 (vk_pages_changed: every write-watch query resets the OS bits, so each
 // query stamps the pages it saw with a new generation shared by all users) and textures.c:240-270 (deferred
@@ -43,7 +43,7 @@ typedef struct PoolRec {
     VkBuffer buf;
     VkDeviceMemory mem;                // POOL_IMPORT
     VmaAllocation alloc;               // POOL_PHYS
-    VPage *pt;                         // POOL_VIRT: size / 64 KiB entries
+    VPage *pt;                         // POOL_VIRT: size / NVN_VPOOL_PAGE entries
     uint64_t npages;
     volatile int32_t used;                // resolved at least once: the GPU may still read it at finalize
     volatile uint8_t lazy;                // POOL_IMPORT whose import is deferred to the first GPU use (TOTK_POOL_LAZY, lazy_import)

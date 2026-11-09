@@ -79,7 +79,7 @@ static Span gva[GVA_MAX];   // ranges handed out in the GPU window, sorted by lo
 static int ngva;
 static pidx pool_index;
 
-// First fit in [RT_GPU_VA_BASE, +RT_GPU_VA_SIZE); size is a multiple of 64 KiB, so every range stays 64 KiB aligned.
+// First fit in [RT_GPU_VA_BASE, +RT_GPU_VA_SIZE); size is a multiple of NVN_VPOOL_PAGE.
 static uint64_t gva_alloc(uint64_t size) {
     plat_mutex_lock(&pool_lock);
     uint64_t at = RT_GPU_VA_BASE, r = 0;
@@ -139,7 +139,8 @@ static int pool_place(pool_t *o) {
     const char *kind = phys ? "physical" : "virtual";
     if (phys && virt) { rt_log("nvn: pool flags %#x are both PHYSICAL and VIRTUAL", o->flags); return 0; }
     if (!o->size || o->size % NVN_VPOOL_PAGE) {
-        rt_log("nvn: %s pool size %#llx is not a multiple of 64 KiB", kind, (unsigned long long)o->size);
+        rt_log("nvn: %s pool size %#llx is not a multiple of the pool page (%#llx)", kind,
+               (unsigned long long)o->size, (unsigned long long)NVN_VPOOL_PAGE);
         return 0;
     }
     if (virt && o->mem) { rt_log("nvn: virtual pool given storage %p", (void *)o->mem); return 0; }
@@ -176,7 +177,8 @@ static const int devinfo[] = {   // Tegra X1 values (nnheaders nvn_DeviceConstan
     [0x1B] = 16, [0x1C] = 1536, [0x1D] = 1024, [0x1E] = 64, [0x1F] = 1536, [0x20] = 65535, [0x21] = 65535, [0x22] = 65535,
     [0x23] = 8, [0x24] = 1048576, [0x25] = 4096, [0x26] = 16, [0x27] = 4096, [0x28] = 1, [0x29] = 1, [0x2A] = 1,
     [0x2B] = 262144, [0x2C] = 15, [0x2D] = 2048, [0x2E] = 1, [0x2F] = 1, [0x30] = 14, [0x31] = 5, [0x32] = 1, [0x33] = 8,
-    [0x34] = 8, [0x35] = 4, [0x36] = 32, [0x37] = 128, [0x38] = 32, [0x39] = 128, [0x3A] = 65536, [0x3B] = 1, [0x3C] = 4,
+    // 0x3A MEMORY_POOL_PAGE_SIZE: 4 KiB on Ampere / Switch 2 (was 64 KiB on X1); must match NVN_VPOOL_PAGE.
+    [0x34] = 8, [0x35] = 4, [0x36] = 32, [0x37] = 128, [0x38] = 32, [0x39] = 128, [0x3A] = 4096, [0x3B] = 1, [0x3C] = 4,
     [0x3D] = 16384, [0x3E] = 134217728, [0x3F] = 2048, [0x40] = 16384, [0x41] = 16384, [0x42] = 1, [0x43] = 1, [0x44] = 1,
     [0x45] = 1, [0x46] = 5, [0x47] = 1, [0x48] = 1, [0x49] = 1, [0x4A] = 1, [0x4B] = 1, [0x4C] = 1, [0x4D] = 16,
     [0x4E] = 1024, [0x4F] = 32, [0x50] = 4096, [0x51] = 65536, [0x52] = 65536, [0x53] = 256, [0x54] = 16384,
@@ -364,8 +366,9 @@ static int check_request(const pool_t *v, const nvn_mapping_t *r, int i) {
         return 0;
     }
     if (((uint64_t)r->virtual_offset | (uint64_t)r->physical_offset | r->size) % NVN_VPOOL_PAGE) {
-        rt_log("nvn: MapVirtual request %d not 64 KiB aligned (v %#llx p %#llx n %#llx)", i,
-               (unsigned long long)r->virtual_offset, (unsigned long long)r->physical_offset, (unsigned long long)r->size);
+        rt_log("nvn: MapVirtual request %d not pool-page aligned (page %#llx; v %#llx p %#llx n %#llx)", i,
+               (unsigned long long)NVN_VPOOL_PAGE, (unsigned long long)r->virtual_offset,
+               (unsigned long long)r->physical_offset, (unsigned long long)r->size);
         return 0;
     }
     if (end < r->size || end > v->size) {
