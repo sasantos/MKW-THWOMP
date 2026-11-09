@@ -1640,6 +1640,10 @@ void __wrap_f_7000192d60(Cpu *c) {
                     uint64_t vt = *(const uint64_t *)(uintptr_t)cur;
                     if (vt >= 0x100000000ull && vt < 0x8000000000ull) {
                         uint64_t slot10 = *(const uint64_t *)(uintptr_t)(vt + 0x10);
+                        // Only the known delegate layout is safe to patch: writing noop into
+                        // vt+0x10 for every unknown slot10 corrupted heap "vtables" (slot10 values
+                        // like 0, 1, or other object pointers) and crashed soon after in
+                        // f_70001920a0 (host AV on a garbage guest address).
                         if (slot10 == 0x7002921330ull) {
                             uint64_t *pfn = (uint64_t *)(uintptr_t)(cur + 64);
                             if (!rt_dispatch_lookup(*pfn)) {
@@ -1648,9 +1652,11 @@ void __wrap_f_7000192d60(Cpu *c) {
                                 *pfn = noop;
                             }
                         } else if (!rt_dispatch_lookup(slot10)) {
-                            rt_log("system: f_7000192d60 item at %#llx invalid slot10 %#llx, replacing with noop",
-                                   (unsigned long long)cur, (unsigned long long)slot10);
-                            *(uint64_t *)(uintptr_t)(vt + 0x10) = noop;
+                            static int s_slot10_skip_logs;
+                            if (s_slot10_skip_logs++ < 8) {
+                                rt_log("system: f_7000192d60 item at %#llx unknown slot10 %#llx, leaving untouched",
+                                       (unsigned long long)cur, (unsigned long long)slot10);
+                            }
                         }
                     }
                     uint64_t next = *(const uint64_t *)(uintptr_t)(cur + off + 8);

@@ -628,21 +628,29 @@ static int copy_decoded_astc(VkExec *ex, const p_copy_t2t *p) {
         uint32_t bbw = f.astc_bc ? 4u : (uint32_t)f.astc_bw, bbh = f.astc_bc ? 4u : (uint32_t)f.astc_bh;
         uint32_t nw = s.w < d.w ? s.w : d.w, nh = s.h < d.h ? s.h : d.h;
         uint32_t aw = bbw ? nw / bbw * bbw : nw, ah = bbh ? nh / bbh * bbh : nh;
+        uint32_t src_w = max1(si->width >> s.level), src_h = max1(si->height >> s.level);
+        uint32_t dst_w = max1(di->width >> d.level), dst_h = max1(di->height >> d.level);
+        int origin_ok = (!bbw || (!(s.x % (int)bbw) && !(d.x % (int)bbw))) &&
+                        (!bbh || (!(s.y % (int)bbh) && !(d.y % (int)bbh)));
         if (aw && ah) {
             s.w = d.w = aw;
             s.h = d.h = ah;
-        } else if (nw && nh && (!bbw || (!(s.x % (int)bbw) && !(d.x % (int)bbw))) &&
-                   (!bbh || (!(s.y % (int)bbh) && !(d.y % (int)bbh)))) {
-            // Partial BC/ASTC block on a CompactLayers mip edge (e.g. 4x2 into 4x4): match the smaller
-            // extent when both origins stay on a block corner. Vulkan allows a non-multiple extent only
-            // when the copy ends on that image's edge; skip below if either side is not at its edge.
-            uint32_t src_w = max1(si->width >> s.level), src_h = max1(si->height >> s.level);
-            uint32_t dst_w = max1(di->width >> d.level), dst_h = max1(di->height >> d.level);
-            int src_edge = (uint32_t)s.x + nw == src_w || (uint32_t)s.y + nh == src_h;
-            int dst_edge = (uint32_t)d.x + nw == dst_w || (uint32_t)d.y + nh == dst_h;
-            if (src_edge && dst_edge) {
-                s.w = d.w = nw;
-                s.h = d.h = nh;
+        } else if (origin_ok && bbw && bbh) {
+            // Grow to the next full block when both images contain it (3x3/4x2→4x4 tile writes).
+            // Otherwise keep a partial extent only when both copies end on a mip edge.
+            uint32_t mw = s.w > d.w ? s.w : d.w, mh = s.h > d.h ? s.h : d.h;
+            uint32_t ew = (mw + bbw - 1) / bbw * bbw, eh = (mh + bbh - 1) / bbh * bbh;
+            if (ew && eh && (uint32_t)s.x + ew <= src_w && (uint32_t)s.y + eh <= src_h &&
+                (uint32_t)d.x + ew <= dst_w && (uint32_t)d.y + eh <= dst_h) {
+                s.w = d.w = ew;
+                s.h = d.h = eh;
+            } else if (nw && nh) {
+                int src_edge = (uint32_t)s.x + nw == src_w || (uint32_t)s.y + nh == src_h;
+                int dst_edge = (uint32_t)d.x + nw == dst_w || (uint32_t)d.y + nh == dst_h;
+                if (src_edge && dst_edge) {
+                    s.w = d.w = nw;
+                    s.h = d.h = nh;
+                }
             }
         }
     }

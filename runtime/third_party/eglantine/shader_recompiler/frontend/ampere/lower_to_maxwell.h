@@ -152,6 +152,14 @@ inline LoweredProgram LowerToMaxwell(std::span<const Instruction> code,
             opcode = opcode == 0x2a4 ? 0x224 : opcode == 0x8a4 ? 0x824 : opcode == 0x4a4 ? 0x424 : opcode == 0x891 ? 0x811 : opcode == 0x890 ? 0x810
                    : opcode == 0x292 || opcode == 0x092 ? 0x212 : opcode == 0x892 ? 0x812 : opcode == 0x291 ? 0x211 : 0x210;
         }
+        // UPOPC keeps its native opcode (handled below) but still needs a UPn guard swap when
+        // predicated: MKW tessellation uses @UP1 UPOPC UR9, UR8 (predicate nibble 9).
+        if (opcode == 0x2bf && insn.Bits(12, 4) != 7) {
+            if ((insn.Bits(12, 4) & 7) == 7)
+                return fail(index, "native inverted uniform true predicate");
+            uniform_guard = true;
+            checked_guard = true;
+        }
         const bool uniform_predication = opcode == 0xabb || opcode == 0xab9 || opcode == 0xc82 || opcode == 0x882;
         const u32 native_predicate = insn.Bits(12, 4);
         const bool guarded_uniform = (uniform_predication || uniform_guard) && native_predicate != 7;
@@ -304,12 +312,15 @@ inline LoweredProgram LowerToMaxwell(std::span<const Instruction> code,
         };
         // UPOPC (Mesa OpPopC encode_ualu 0x0bf, form 1 -> Bits(0,12)==0x2bf). Handled before the
         // main switch so a sparse jump table cannot miss it; MKW tessellation rejects otherwise.
+        // Predicated forms use the uniform_guard swap above (native_predicate may be UPn, not PT).
         bool opcode_handled = false;
         if (opcode == 0x2bf) {
-            const u32 ureg_src = insn.words[1] & 0x3fU;
-            if (dest >= 16 || ureg_src >= 16 || (insn.words[2] & ~0x08000000U) || native_predicate != 7)
+            const u32 ureg_dst = uniform_register(static_cast<u32>(dest));
+            const u32 ureg_src = uniform_register(insn.words[1] & 0x3fU);
+            if (ureg_dst == ~0U || ureg_dst == 255 || ureg_src == ~0U || ureg_src == 255 ||
+                (insn.words[2] & ~0x08000000U))
                 return fail(index, "native uniform population count mode");
-            emit(0x5c08000000000000ULL | predicate | (dest + 216) | (u64{ureg_src + 216} << 20) |
+            emit(0x5c08000000000000ULL | predicate | ureg_dst | (u64{ureg_src} << 20) |
                  (u64{insn.Bits(63, 1)} << 40));
             opcode_handled = true;
         }
