@@ -594,8 +594,8 @@ static int copy_decoded_astc(VkExec *ex, const p_copy_t2t *p) {
         return 1;
     }
     // CompactLayers: dest may be a folded top mip (scaled down). BC/ASTC cannot vkCmdBlitImage, so pick a
-    // same-size source mip when the staging image has one. Block expansion can also leave a 1-block edge
-    // mismatch (429→432 vs 429); take the aligned intersection.
+    // same-size source or dest mip when the other image has one. Block expansion can also leave a 1-block
+    // edge mismatch (429→432 vs 429, or 4x2→4x4 on a trimmed edge); take the aligned intersection.
     if ((s.w != d.w || s.h != d.h) && si->levels > 1) {
         uint32_t old = s.level;
         for (uint32_t lv = old + 1; lv < si->levels; lv++) {
@@ -610,14 +610,40 @@ static int copy_decoded_astc(VkExec *ex, const p_copy_t2t *p) {
             }
         }
     }
+    if ((s.w != d.w || s.h != d.h) && di->levels > 1) {
+        uint32_t old = d.level;
+        for (uint32_t lv = old + 1; lv < di->levels; lv++) {
+            if (max1(di->width >> lv) == s.w && max1(di->height >> lv) == s.h) {
+                uint32_t sh = lv - old;
+                d.level = lv;
+                d.x = (int32_t)((uint32_t)d.x >> sh);
+                d.y = (int32_t)((uint32_t)d.y >> sh);
+                d.w = s.w;
+                d.h = s.h;
+                break;
+            }
+        }
+    }
     if (s.w != d.w || s.h != d.h) {
         uint32_t bbw = f.astc_bc ? 4u : (uint32_t)f.astc_bw, bbh = f.astc_bc ? 4u : (uint32_t)f.astc_bh;
         uint32_t nw = s.w < d.w ? s.w : d.w, nh = s.h < d.h ? s.h : d.h;
-        if (bbw) nw = nw / bbw * bbw;
-        if (bbh) nh = nh / bbh * bbh;
-        if (nw && nh) {
-            s.w = d.w = nw;
-            s.h = d.h = nh;
+        uint32_t aw = bbw ? nw / bbw * bbw : nw, ah = bbh ? nh / bbh * bbh : nh;
+        if (aw && ah) {
+            s.w = d.w = aw;
+            s.h = d.h = ah;
+        } else if (nw && nh && (!bbw || (!(s.x % (int)bbw) && !(d.x % (int)bbw))) &&
+                   (!bbh || (!(s.y % (int)bbh) && !(d.y % (int)bbh)))) {
+            // Partial BC/ASTC block on a CompactLayers mip edge (e.g. 4x2 into 4x4): match the smaller
+            // extent when both origins stay on a block corner. Vulkan allows a non-multiple extent only
+            // when the copy ends on that image's edge; skip below if either side is not at its edge.
+            uint32_t src_w = max1(si->width >> s.level), src_h = max1(si->height >> s.level);
+            uint32_t dst_w = max1(di->width >> d.level), dst_h = max1(di->height >> d.level);
+            int src_edge = (uint32_t)s.x + nw == src_w || (uint32_t)s.y + nh == src_h;
+            int dst_edge = (uint32_t)d.x + nw == dst_w || (uint32_t)d.y + nh == dst_h;
+            if (src_edge && dst_edge) {
+                s.w = d.w = nw;
+                s.h = d.h = nh;
+            }
         }
     }
     if (s.w != d.w || s.h != d.h) {

@@ -938,6 +938,13 @@ inline LoweredProgram LowerToMaxwell(std::span<const Instruction> code,
             emit(0x3828000000000000ULL | predicate | (dest + 216) | (u64{insn.words[1] + 216} << 8) |
                  (u64{1} << 39) | (u64{1} << 40));
             break;
+        case 0x2bf: // UPOPC, uniform population count (Mesa OpPopC encode_ualu 0x0bf). MKW tessellation
+                    // programs use it; rejecting the opcode drops the whole stage-3 draw (black meshes).
+            if (dest >= 16 || insn.words[1] >= 16 || insn.words[2] != 0x08000000 || native_predicate != 7)
+                return fail(index, "native uniform population count mode");
+            emit(0x5c08000000000000ULL | predicate | (dest + 216) | (u64{insn.words[1] + 216} << 20) |
+                 (u64{insn.Bits(63, 1)} << 40));
+            break;
         case 0x3a1: { // MATCH.ALL.U64 with only the all-equal predicate retained.
             const u32 source = insn.Bits(24, 8), target = insn.Bits(81, 3);
             if (dest != 255 || source >= 254 || (source & 1) || target >= 6 ||
