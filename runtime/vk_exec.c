@@ -265,9 +265,10 @@ static int bc_target(const tex_t *t, const view_t *v, int has_v, const VkTexImag
         return 0;
     VkFormat fmt;
     BcStandIn s;
-    uint32_t level = has_v && v->set_levels ? v->base_level : 0;
+    uint32_t guest_level = has_v && v->set_levels ? v->base_level : 0;
+    uint32_t level = guest_level >= img->host_mip0 ? guest_level - img->host_mip0 : 0;
     if (level >= img->levels) {
-        warn_once(W_LEVEL, "render target level %u of a %u-level texture: left out", level, img->levels);
+        warn_once(W_LEVEL, "render target level %u of a %u-level texture: left out", guest_level, img->levels);
         return 1;
     }
     if (!has_v || !v->set_format || !view_format(t, v, 1, &fmt) || !bc_standin(img, level, fmt, &s)) {
@@ -306,9 +307,10 @@ static void resolve_target(const tex_t *t, const view_t *v, int has_v, int depth
                   t->d.format, t->d.target, t->d.width, t->d.height);
         return;
     }
-    uint32_t level = has_v && v->set_levels ? v->base_level : 0;
+    uint32_t guest_level = has_v && v->set_levels ? v->base_level : 0;
+    uint32_t level = guest_level >= img->host_mip0 ? guest_level - img->host_mip0 : 0;
     if (level >= img->levels) {
-        warn_once(W_LEVEL, "render target level %u of a %u-level texture: left out", level, img->levels);
+        warn_once(W_LEVEL, "render target level %u of a %u-level texture: left out", guest_level, img->levels);
         return;
     }
     // A 3D level's depth planes take the place of layers (Vulkan views them as the array layers of a 2D array view).

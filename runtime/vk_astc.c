@@ -355,9 +355,27 @@ int vk_astc_mode(void) {
             rt_log("vk: ASTC compute decoder unavailable on %s: ASTC decodes on the CPU", c->props.deviceName);
         }
         if (G.failed && m != VK_ASTC_NATIVE) m = VK_ASTC_CPU;
-        G.bc = m == VK_ASTC_GPU && G.pipe && create_bc_pipeline(c);
+        // TOTK_ASTC_BC=1 forces BC3. Auto (default 0) also turns it on when the device has no native ASTC, or when
+        // the device-local budget is under 12 GiB (Eglantine-MKW NX2_VRAM): Switch 2 titles otherwise decode to RGBA8
+        // and exhaust VRAM (MKW's 8K×68 terrain arrays alone need several GiB as RGBA8).
+        int want_bc = 0;
+        if (m == VK_ASTC_GPU && G.pipe) {
+            want_bc = cfg_bool("TOTK_ASTC_BC");
+            if (!want_bc && !native_device(c)) want_bc = 1;
+            if (!want_bc) {
+                uint64_t used = 0, budget = 0;
+                int exact = 0;
+                if (vk_mem_vram(&used, &budget, &exact) && budget && budget < (12ull << 30)) want_bc = 1;
+            }
+            if (want_bc && !create_bc_pipeline(c)) {
+                rt_log("vk: ASTC BC3 encoder unavailable: keeping RGBA8");
+                want_bc = 0;
+            }
+        }
+        G.bc = want_bc;
         G.mode = m;
-        rt_log("vk: ASTC textures: %s (textureCompressionASTC_LDR %d)", mode_name(m), native_device(c));
+        rt_log("vk: ASTC textures: %s%s (textureCompressionASTC_LDR %d)", mode_name(m),
+               G.bc ? ", BC3 recompress" : "", native_device(c));
     }
     m = G.mode;
     plat_mutex_unlock(&g_lock);
@@ -413,7 +431,7 @@ static VkDeviceSize region_bc(const VkAstcRegion *r) { return region_in(r, 4, 4)
 
 typedef struct { uint32_t in_base, out_base, width, height, bx, bslice; } BcPush;   // bc3_encode.comp Params
 
-int vk_astc_record(VkCommandBuffer cb, VkBuffer src, VkDeviceSize src_size, const VkAstcRegion *rg, int n, uint32_t bw,
+int vk_astc_record(VkCommandBuffer cb, VkBuffer src, VkDeviceSize src_size, const VkAstcRegion *rg0, int n0, uint32_t bw,
                    uint32_t bh, int srgb, int bc, VkImage img, VkImageAspectFlags aspect, VkBuffer readback) {
     static volatile int32_t n_fail, n_unaligned;
     (void)src_size;
@@ -423,6 +441,49 @@ int vk_astc_record(VkCommandBuffer cb, VkBuffer src, VkDeviceSize src_size, cons
     VkPipeline pipe = G.dev == c->device ? G.pipe : VK_NULL_HANDLE, bc_pipe = G.dev == c->device ? G.bc_pipe : VK_NULL_HANDLE;
     plat_mutex_unlock_shared(&g_lock);
     if (!pipe || (bc && !bc_pipe)) return 0;
+    // Split regions whose RGBA8 footprint exceeds CHUNK_OUT into block-aligned height strips so scratch stays bounded
+    // (MKW's 8K terrain layers were ~268 MiB as one region and failed to allocate). Cap estimate at one strip per
+    // block-row so the strip loop cannot overrun the buffer.
+    int need_split = 0, n_est = 0;
+    for (int i = 0; i < n0; i++) {
+        if (region_out(&rg0[i]) > CHUNK_OUT) {
+            need_split = 1;
+            n_est += (int)((rg0[i].h + bh - 1) / bh);   // worst case: one strip per block row
+        } else {
+            n_est++;
+        }
+    }
+    VkAstcRegion *rg_split = need_split ? calloc((size_t)n_est, sizeof *rg_split) : NULL;
+    const VkAstcRegion *rg = rg0;
+    int n = n0;
+    if (rg_split) {
+        int k = 0;
+        for (int i = 0; i < n0; i++) {
+            VkDeviceSize o = region_out(&rg0[i]);
+            if (o <= CHUNK_OUT) {
+                rg_split[k++] = rg0[i];
+                continue;
+            }
+            uint32_t row_bytes = rg0[i].w * 4, max_h = (uint32_t)(CHUNK_OUT / (row_bytes ? row_bytes : 1));
+            if (max_h < bh) max_h = bh;
+            max_h = max_h / bh * bh;
+            if (!max_h) max_h = bh;
+            uint32_t y = 0, bx = (rg0[i].w + bw - 1) / bw;
+            while (y < rg0[i].h && k < n_est) {
+                uint32_t h = rg0[i].h - y < max_h ? rg0[i].h - y : max_h;
+                h = h / bh * bh;
+                if (!h) h = rg0[i].h - y < bh ? rg0[i].h - y : bh;
+                VkAstcRegion s = rg0[i];
+                s.h = h;
+                s.offset.y = rg0[i].offset.y + (int32_t)y;
+                s.src = rg0[i].src + (VkDeviceSize)(y / bh) * bx * 16 * rg0[i].slices;
+                rg_split[k++] = s;
+                y += h;
+            }
+        }
+        rg = rg_split;
+        n = k;
+    }
     if (bc) {
         readback = VK_NULL_HANDLE;
         for (int i = 0; i < n; i++)   // a BC copy starts on a block corner; a WriteTexels region of a 5x5 or 6x6 footprint may not
@@ -430,6 +491,7 @@ int vk_astc_record(VkCommandBuffer cb, VkBuffer src, VkDeviceSize src_size, cons
                 if (plat_inc32(&n_unaligned) <= 16)
                     rt_log("vk: ASTC to BC3: region at %d,%d is not on a 4x4 block corner: texture left as it was",
                            rg[i].offset.x, rg[i].offset.y);
+                free(rg_split);
                 return 0;
             }
     }
@@ -443,7 +505,10 @@ int vk_astc_record(VkCommandBuffer cb, VkBuffer src, VkDeviceSize src_size, cons
         if (co > cap_out) cap_out = co;
         if (cb3 > cap_bc) cap_bc = cb3;
     }
-    if (!out_total) return 1;
+    if (!out_total) {
+        free(rg_split);
+        return 1;
+    }
     VkDeviceSize al = c->props.limits.minStorageBufferOffsetAlignment;   // the texels bind at cap_in, the BC3 blocks after them
     if (al < 16) al = 16;
     cap_in = (cap_in + al - 1) / al * al;
@@ -459,6 +524,7 @@ int vk_astc_record(VkCommandBuffer cb, VkBuffer src, VkDeviceSize src_size, cons
         if (plat_inc32(&n_fail) <= 16)
             rt_log("vk: ASTC scratch buffer of %llu bytes failed: texture left undecoded",
                    (unsigned long long)(cap_in + cap_out));
+        free(rg_split);
         return 0;
     }
     plat_mutex_lock(&g_lock);
@@ -593,6 +659,7 @@ int vk_astc_record(VkCommandBuffer cb, VkBuffer src, VkDeviceSize src_size, cons
     }
     n_dispatch += (uint64_t)n;
     free(copies), free(bcp);
+    free(rg_split);
     vk_defer_buffer(sb, sa);
     return 1;
 }

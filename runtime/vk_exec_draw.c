@@ -600,9 +600,12 @@ static VkImageView get_view(VkExec *ex, const VkTexImage *img, const view_t *v, 
     default: ok = img->type == VK_IMAGE_TYPE_2D; break;
     }
     if (!ok) return VK_NULL_HANDLE;
-    uint32_t l0 = hv && v->set_levels ? v->base_level : 0;
+    // CompactLayers: guest mip img->host_mip0 is host level 0; clamp guest levels into the trimmed image.
+    uint32_t guest_l0 = hv && v->set_levels ? v->base_level : 0;
+    uint32_t l0 = guest_l0 >= img->host_mip0 ? guest_l0 - img->host_mip0 : 0;
     if (l0 >= img->levels) return VK_NULL_HANDLE;
-    uint32_t nl = hv && v->set_levels && v->nlevels ? v->nlevels : img->levels - l0;
+    uint32_t guest_nl = hv && v->set_levels && v->nlevels ? v->nlevels : 0;
+    uint32_t nl = guest_nl ? guest_nl : img->levels - l0;
     if (l0 + nl > img->levels) nl = img->levels - l0;
     if (storage) nl = 1;
     uint32_t y0 = 0, ny = 1;
@@ -1302,7 +1305,15 @@ typedef struct { VkImage image; uint32_t l0, l1, a0, a1; } SubRange;
 
 static SubRange sub_of(const VkTexImage *img, const view_t *v, int hv) {
     SubRange r = {img->image, 0, img->levels, 0, img->layers};
-    if (hv && v->set_levels) r.l0 = v->base_level, r.l1 = v->base_level + (v->nlevels ? v->nlevels : img->levels);
+    if (hv && v->set_levels) {
+        uint32_t guest_l0 = v->base_level;
+        uint32_t l0 = guest_l0 >= img->host_mip0 ? guest_l0 - img->host_mip0 : 0;
+        uint32_t nl = v->nlevels ? v->nlevels : img->levels - l0;
+        if (l0 >= img->levels) l0 = img->levels ? img->levels - 1 : 0;
+        if (l0 + nl > img->levels) nl = img->levels - l0;
+        r.l0 = l0;
+        r.l1 = l0 + nl;
+    }
     if (hv && v->set_layers) r.a0 = v->min_layer, r.a1 = v->min_layer + (v->nlayers ? v->nlayers : img->layers);
     return r;
 }

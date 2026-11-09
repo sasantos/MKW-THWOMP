@@ -146,6 +146,18 @@ static void unlock(void) { plat_rmutex_unlock(&tex_lock); }
 static uint32_t umax(uint32_t a, uint32_t b) { return a > b ? a : b; }
 static uint32_t mip(uint32_t v, unsigned lv) { return umax(v >> lv, 1); }
 
+// Host bytes for a mip chain (bpt ≈ 4 for RGBA8, 1 for BC3). Used to trim huge Switch 2 ASTC arrays.
+static uint64_t est_tex_bytes(uint32_t w, uint32_t h, uint32_t depth, uint32_t levels, uint32_t layers, uint32_t bpt) {
+    uint64_t sum = 0;
+    for (uint32_t lv = 0; lv < levels; lv++) {
+        uint32_t mw = mip(w, lv), mh = mip(h, lv), md = depth > 1 ? mip(depth, lv) : 1;
+        sum += (uint64_t)mw * mh * md * layers * bpt;
+    }
+    return sum;
+}
+
+enum { COMPACT_ASTC_BUDGET = 256u << 20 };   // Eglantine CompactLayers: keep low mips under ~256 MiB
+
 static void make_key(const tex_t *t, TexKey *k) {
     memset(k, 0, sizeof *k);
     k->addr = (uintptr_t)t->mem;
@@ -395,6 +407,35 @@ static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
     int fb_usage = c->feedback == VK_FEEDBACK_LAYOUT && !block_views &&
                    (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT));
     if (fb_usage) ci.usage = usage |= VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+    uint32_t host_mip0 = 0, guest_w = w, guest_h = h, guest_levels = levels;
+    // CompactLayers (Eglantine PR #570): MKW's 8192x8192x68 ASTC terrain arrays do not fit as full RGBA8/BC3.
+    // Drop top guest mips until the host image is under COMPACT_ASTC_BUDGET (or 1024px), then create that size.
+    if (f.astc_bw && samples == 1 && type != VK_IMAGE_TYPE_3D) {
+        uint32_t bpt = f.astc_bc || vk_astc_bc() ? 1u : 4u;
+        if (!f.astc_bc && vk_astc_bc()) {
+            f.vk = f.astc_srgb ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK;
+            f.astc_bc = 1;
+            ci.format = f.vk;
+            bpt = 1;
+        }
+        uint64_t need = est_tex_bytes(w, h, depth, levels, layers, bpt);
+        int huge = layers >= 16 && umax(w, h) >= 4096;
+        if (huge || need > COMPACT_ASTC_BUDGET) {
+            while (levels > 1 && (est_tex_bytes(w, h, depth, levels, layers, bpt) > COMPACT_ASTC_BUDGET || umax(w, h) > 1024)) {
+                host_mip0++;
+                w = mip(guest_w, host_mip0);
+                h = mip(guest_h, host_mip0);
+                levels = guest_levels > host_mip0 ? guest_levels - host_mip0 : 1;
+            }
+            ci.extent.width = w;
+            ci.extent.height = h;
+            ci.mipLevels = levels;
+            if (host_mip0)
+                rt_log("vk: CompactLayers ASTC %#x %ux%u x%u -> host %ux%u levels %u (skip %u guest mips, ~%.0f MiB)",
+                       d->format, guest_w, guest_h, layers, w, h, levels, host_mip0,
+                       est_tex_bytes(w, h, depth, levels, layers, bpt) / 1048576.0);
+        }
+    }
     Tex *e = calloc(1, sizeof *e);
     if (!e) rt_fatal("vk: out of memory for a texture");
     e->key = *k;
@@ -402,7 +443,8 @@ static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
     e->f = f;
     e->pub.addr = k->addr;
     VkImage img = VK_NULL_HANDLE;
-    if (nvn_gpu_only(k->addr)) {   // storage in a physical or virtual pool: alias the pool memory (section 3.2)
+    // Trimmed ASTC arrays are smaller than the guest pool allocation: always take own memory.
+    if (!host_mip0 && nvn_gpu_only(k->addr)) {   // storage in a physical or virtual pool: alias the pool memory (section 3.2)
         if (vkCreateImage(c->device, &ci, NULL, &img) == VK_SUCCESS && !bind_pool_memory(c, e, img, L.size)) {
             vkDestroyImage(c->device, img, NULL);
             img = VK_NULL_HANDLE;
@@ -420,12 +462,27 @@ static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
             r = vmaCreateImage(c->vma, &ci, &ai, &img, &e->alloc, NULL);
             if (r == VK_SUCCESS) {
                 e->f = f;
-                rt_log("vk: mega-texture %ux%ux%u layers %u fell back to BC3 (%s)", w, h, depth, layers, f.astc_srgb ? "SRGB" : "UNORM");
+                rt_log("vk: mega-texture %ux%ux%u layers %u fell back to BC3 (%s)", guest_w, guest_h, depth, layers,
+                       f.astc_srgb ? "SRGB" : "UNORM");
             }
+        }
+        // Still over budget: keep trimming top mips until create succeeds or only 1x1 remains.
+        while (r != VK_SUCCESS && f.astc_bw && levels > 1) {
+            host_mip0++;
+            w = mip(guest_w, host_mip0);
+            h = mip(guest_h, host_mip0);
+            levels = guest_levels > host_mip0 ? guest_levels - host_mip0 : 1;
+            ci.extent.width = w;
+            ci.extent.height = h;
+            ci.mipLevels = levels;
+            r = vmaCreateImage(c->vma, &ci, &ai, &img, &e->alloc, NULL);
+            if (r == VK_SUCCESS)
+                rt_log("vk: CompactLayers retry ASTC %#x host %ux%u levels %u (skip %u)", d->format, w, h, levels,
+                       host_mip0);
         }
         if (r != VK_SUCCESS) {
             log_limited(&n_failed, "image creation failed (%d): nvn fmt %#x %ux%ux%u target %d levels %u layers %u", (int)r,
-                        d->format, w, h, depth, d->target, levels, layers);
+                        d->format, guest_w, guest_h, depth, d->target, guest_levels, layers);
             free(e);
             return NULL;
         }
@@ -437,6 +494,8 @@ static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
     p->usage = usage;
     p->aspect = aspect_of(&f);
     p->width = w, p->height = h, p->depth = depth, p->levels = levels, p->layers = layers, p->samples = samples;
+    p->host_mip0 = (uint8_t)(host_mip0 > 255 ? 255 : host_mip0);
+    e->f = f;
     p->view_type = type == VK_IMAGE_TYPE_1D ? (d->target == NVN_TEXTURE_TARGET_1D_ARRAY ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D)
                  : type == VK_IMAGE_TYPE_3D ? VK_IMAGE_VIEW_TYPE_3D
                  : d->target == NVN_TEXTURE_TARGET_CUBEMAP && (flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) ? VK_IMAGE_VIEW_TYPE_CUBE
@@ -655,29 +714,33 @@ static void upload(Tex *e) {
     if (!bpb || !t->mem) return;
     uint64_t p0 = perf_begin(), u0 = kern_now_ns();
     int linear = nvn_tex_is_linear(d), is3d = d->target == NVN_TEXTURE_TARGET_3D, one_d = e->pub.type == VK_IMAGE_TYPE_1D;
-    uint32_t levels = linear ? 1 : e->pub.levels, layers = linear ? 1 : e->pub.layers;
+    uint32_t host_levels = linear ? 1 : e->pub.levels, layers = linear ? 1 : e->pub.layers;
+    uint32_t skip = linear ? 0 : e->pub.host_mip0;   // CompactLayers: guest mip skip maps to host level 0
     int astc = e->f.astc_bw != 0, rgb = e->f.expand_rgb;
     int agpu = astc && vk_astc_gpu(), acheck = agpu && vk_astc_mode() == VK_ASTC_CHECK;   // raw blocks to the GPU
-    uint32_t n = levels * layers, k = 0;
+    uint32_t n = host_levels * layers, k = 0;
     VkBufferImageCopy *rg = calloc(n, sizeof *rg);
     VkAstcRegion *ar = agpu ? calloc(n, sizeof *ar) : NULL;
     VkDeviceSize total = 0, decoded = 0;
-    for (uint32_t lv = 0; lv < levels; lv++)
+    for (uint32_t hl = 0; hl < host_levels; hl++) {
+        uint32_t lv = hl + skip;   // guest level
         for (uint32_t ly = 0; ly < layers; ly++) {
             uint32_t w = mip(d->width, lv), h = one_d ? 1 : mip(d->height, lv), sl = is3d ? mip(d->depth, lv) : 1;
             uint64_t texels = (uint64_t)w * h * sl, raw = (uint64_t)(w + bw - 1) / bw * bpb * ((h + bh - 1) / bh) * sl;
             uint64_t out = agpu ? raw : astc ? texels * 4 : rgb ? texels * (uint64_t)bpb / 3 * 4 : raw;
-            rg[k++] = (VkBufferImageCopy){.bufferOffset = total, .imageSubresource = {e->pub.aspect, lv, ly, 1},
+            rg[k++] = (VkBufferImageCopy){.bufferOffset = total, .imageSubresource = {e->pub.aspect, hl, ly, 1},
                                           .imageExtent = {w, h, sl}};
             total += (out + 15) & ~15ull;
             decoded += texels * 4;
         }
+    }
     VkCommandBuffer cb = vk_upload_begin();
     VkBuffer sb, rbuf = VK_NULL_HANDLE;
     VmaAllocation ralloc = NULL;
     uint8_t *stg = vk_staging(total, &sb, NULL), *rmap = acheck ? vk_staging(decoded, &rbuf, &ralloc) : NULL;
     k = 0;
-    for (uint32_t lv = 0; lv < levels; lv++)
+    for (uint32_t hl = 0; hl < host_levels; hl++) {
+        uint32_t lv = hl + skip;
         for (uint32_t ly = 0; ly < layers; ly++, k++) {
             uint32_t w = rg[k].imageExtent.width, h = rg[k].imageExtent.height, sl = rg[k].imageExtent.depth;
             uint32_t rb = (w + bw - 1) / bw * (uint32_t)bpb, rows = (h + bh - 1) / bh;
@@ -689,7 +752,7 @@ static void upload(Tex *e) {
                 memset(tmp ? tmp : dst, 0, raw);
             }
             if (agpu) {
-                ar[k] = (VkAstcRegion){.src = rg[k].bufferOffset, .w = w, .h = h, .slices = sl, .level = lv, .layer = ly};
+                ar[k] = (VkAstcRegion){.src = rg[k].bufferOffset, .w = w, .h = h, .slices = sl, .level = hl, .layer = ly};
             } else if (astc) {
                 uint64_t a0 = perf_begin();
                 for (uint32_t z = 0; z < sl; z++)
@@ -705,6 +768,7 @@ static void upload(Tex *e) {
             }
             free(tmp);
         }
+    }
     uint8_t *raw_copy = acheck ? malloc(total) : NULL;
     if (raw_copy) memcpy(raw_copy, stg, total);
     barrier(cb, ALL_RW, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
